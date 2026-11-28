@@ -1,0 +1,89 @@
+/**
+ * Safe redirect path validator and helper for the job application flow.
+ * Restricts next paths strictly to job details (`^/jobs/[A-Za-z0-9-]+$`).
+ * Prevents open redirects and malicious URL schemes.
+ *
+ * Notice on persistence:
+ * Mirrors the safe destination in `sessionStorage` under `pending_next`
+ * to preserve intent across page reloads during multi-step auth / OTP,
+ * and clears it immediately upon consumption. No tokens or PII are stored.
+ */
+
+const SAFE_NEXT_REGEX = /^\/jobs\/[A-Za-z0-9-]+$/;
+export const PENDING_NEXT_STORAGE_KEY = "pending_next";
+
+/**
+ * Validates whether a given string is a safe return path for jobs.
+ */
+export function isValidNext(path: string | null | undefined): boolean {
+  if (!path || typeof path !== "string") return false;
+  return SAFE_NEXT_REGEX.test(path.trim());
+}
+
+/**
+ * Reads and validates `next` from URL search parameters or a raw query string.
+ * If valid, mirrors to `sessionStorage` as `pending_next`.
+ * If missing from searchParams, attempts to fall back to `sessionStorage`.
+ */
+export function getSafeNext(
+  search: URLSearchParams | string | null | undefined,
+): string | null {
+  let paramValue: string | null = null;
+
+  if (search instanceof URLSearchParams) {
+    paramValue = search.get("next");
+  } else if (typeof search === "string") {
+    const params = new URLSearchParams(search.startsWith("?") ? search : `?${search}`);
+    paramValue = params.get("next");
+  }
+
+  if (isValidNext(paramValue)) {
+    const valid = paramValue!.trim();
+    try {
+      sessionStorage.setItem(PENDING_NEXT_STORAGE_KEY, valid);
+    } catch {
+      /* Session storage may be unavailable */
+    }
+    return valid;
+  }
+
+  // Fallback to mirrored session storage
+  try {
+    const stored = sessionStorage.getItem(PENDING_NEXT_STORAGE_KEY);
+    if (isValidNext(stored)) {
+      return stored!.trim();
+    }
+  } catch {
+    /* ignore */
+  }
+
+  return null;
+}
+
+/**
+ * Consumes the pending next path, clearing it from `sessionStorage`
+ * and returning the validated path or null.
+ */
+export function consumePendingNext(): string | null {
+  try {
+    const stored = sessionStorage.getItem(PENDING_NEXT_STORAGE_KEY);
+    sessionStorage.removeItem(PENDING_NEXT_STORAGE_KEY);
+    if (isValidNext(stored)) {
+      return stored!.trim();
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+/**
+ * Explicitly clears the pending next entry from sessionStorage.
+ */
+export function clearPendingNext(): void {
+  try {
+    sessionStorage.removeItem(PENDING_NEXT_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}

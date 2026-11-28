@@ -1,0 +1,362 @@
+import { useEffect, useRef, useState } from "react";
+import { useForm } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
+import { useMutation } from "@tanstack/react-query";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { CheckCircle2 } from "lucide-react";
+import { ApiError, apiError } from "../../../api/client";
+import { usePreferences } from "../../../stores/preferences";
+import { Alert, Button, Dialog } from "../../../components/ui/primitives";
+import { RegistrationError } from "../../auth/RegistrationError";
+import {
+  aboutDefaults,
+  aboutSchema,
+  type AboutValues,
+} from "../../../schemas/about-you.schema";
+import { allowsNumericInput } from "../../../utils/numeric-input";
+import { AboutYouFields } from "./AboutYouFields";
+import { HealthReportUpload, validReportFile } from "./HealthReportUpload";
+import {
+  aboutValues,
+  loadAbout,
+  saveAbout,
+  reportCodes,
+  type AboutSnapshot,
+  type ReportDraft,
+  type ReportKind,
+} from "./about-you.service";
+import type { WorkerDocument } from "../../../types/worker";
+import type { MessageKey } from "../../../i18n/messages";
+
+export function AboutYouEditor() {
+  const { t, locale } = usePreferences();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const [snapshot, setSnapshot] = useState<AboutSnapshot>();
+  const saved = useRef<AboutSnapshot | undefined>(undefined);
+  const uploaded = useRef(new Map<File, Map<string, WorkerDocument>>());
+  const [reports, setReports] = useState<Record<ReportKind, ReportDraft>>({
+    disability: { documentId: "", expiresOn: "" },
+    chronic: { documentId: "", expiresOn: "" },
+  });
+  const [reportErrors, setReportErrors] = useState<
+    Partial<Record<ReportKind, string>>
+  >({});
+  const [editingIdentity, setEditingIdentity] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [reconcile, setReconcile] = useState(false);
+  const [reloadDialog, setReloadDialog] = useState(false);
+  const [success, setSuccess] = useState(false);
+  const [stage, setStage] = useState<MessageKey>("savingPersonal");
+  const [retryAt, setRetryAt] = useState(0);
+  const [now, setNow] = useState(Date.now());
+  const lock = useRef(false);
+  const mounted = useRef(true);
+  const form = useForm<AboutValues>({
+    defaultValues: aboutDefaults,
+    resolver: zodResolver(
+      aboutSchema(t, !snapshot?.identity || editingIdentity),
+    ),
+  });
+  const values = form.watch();
+  const checkpoint = (next: AboutSnapshot) => {
+    saved.current = next;
+    if (mounted.current) setSnapshot(next);
+  };
+  const hydrate = (next: AboutSnapshot) => {
+    checkpoint(next);
+    form.reset(aboutValues(next));
+    setEditingIdentity(false);
+    setReportErrors({});
+    uploaded.current.clear();
+    setReports({
+      disability: {
+        documentId: next.health?.disability_report_document_id || "",
+        expiresOn: "",
+      },
+      chronic: {
+        documentId: next.health?.chronic_condition_report_document_id || "",
+        expiresOn: "",
+      },
+    });
+  };
+  async function reload() {
+    if (lock.current) return;
+    lock.current = true;
+    setLoading(true);
+    setError(null);
+    try {
+      const next = await loadAbout();
+      if (mounted.current) {
+        hydrate(next);
+        setReconcile(false);
+      }
+    } catch (problem) {
+      if (mounted.current) setError(apiError(problem));
+    } finally {
+      lock.current = false;
+      if (mounted.current) setLoading(false);
+    }
+  }
+  useEffect(() => {
+    mounted.current = true;
+    void reload();
+    return () => {
+      mounted.current = false;
+      uploaded.current.clear();
+    };
+  }, []);
+  useEffect(() => {
+    if (!retryAt) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [retryAt]);
+  const mutation = useMutation({
+    mutationFn: async (input: AboutValues) => {
+      if (!saved.current) throw new ApiError("about_not_loaded");
+      return saveAbout(
+        input,
+        saved.current,
+        reports,
+        editingIdentity,
+        uploaded.current,
+        checkpoint,
+        setStage,
+      );
+    },
+    retry: false,
+    gcTime: 0,
+  });
+  const cooldown = Math.max(0, Math.ceil((retryAt - now) / 1000));
+  const busy = mutation.isPending || loading;
+  function set(name: string, value: string) {
+    if (!(name in aboutDefaults)) return;
+    if (
+      ["height", "weight"].includes(name) &&
+      !allowsNumericInput(value, false)
+    )
+      return;
+    form.setValue(name as keyof AboutValues, value, {
+      shouldDirty: true,
+      shouldValidate: form.formState.isSubmitted,
+    });
+    setSuccess(false);
+    if (name === "disability" || name === "chronic")
+      setReportErrors((old) => ({ ...old, [name]: undefined }));
+  }
+  function focusError() {
+    requestAnimationFrame(() => {
+      const field = document.querySelector<HTMLElement>(
+        '[aria-invalid="true"], .field-error',
+      );
+      field?.scrollIntoView({ block: "center", behavior: "smooth" });
+      field?.focus({ preventScroll: true });
+    });
+  }
+  async function submit(input: AboutValues) {
+    if (lock.current || reconcile || cooldown || !saved.current) return;
+    const issues: Partial<Record<ReportKind, string>> = {};
+    for (const kind of ["disability", "chronic"] as const) {
+      if (input[kind] !== "yes") continue;
+      const draft = reports[kind];
+      const type = saved.current.types.find(
+        (item) => item.code === reportCodes[kind],
+      );
+      const doc = saved.current.documents.find(
+        (item) =>
+          item.id === draft.documentId && item.document_type_id === type?.id,
+      );
+      if (!type) issues[kind] = t("reportTypeUnavailable");
+      else if (draft.file) {
+        if (!validReportFile(draft.file, type))
+          issues[kind] = t("reportFileInvalid");
+        else if (
+          type.requires_expiry &&
+          (!draft.expiresOn ||
+            draft.expiresOn < new Date().toISOString().slice(0, 10))
+        )
+          issues[kind] = t("reportExpiryRequired");
+      } else if (
+        !doc ||
+        !["uploaded", "pending_review", "accepted"].includes(
+          doc.document_status,
+        ) ||
+        (doc.expires_on &&
+          doc.expires_on < new Date().toISOString().slice(0, 10))
+      )
+        issues[kind] = t("reportRequired");
+    }
+    setReportErrors(issues);
+    if (Object.keys(issues).length) {
+      focusError();
+      return;
+    }
+    lock.current = true;
+    setError(null);
+    setSuccess(false);
+    try {
+      const result = await mutation.mutateAsync(input);
+      if (mounted.current) {
+        hydrate(result.snapshot);
+        setSuccess(true);
+        navigate(
+          params.get("return") === "review"
+            ? "/onboarding/review"
+            : "/onboarding/work",
+        );
+      }
+    } catch (problem) {
+      const failure = apiError(problem);
+      if (mounted.current) {
+        setError(failure);
+        if (
+          !failure.status ||
+          failure.status >= 500 ||
+          (failure.status === 409 &&
+            failure.code !== "identity_number_conflict") ||
+          failure.status === 403
+        )
+          setReconcile(true);
+        if (failure.status === 429) {
+          setRetryAt(Date.now() + Math.max(1, failure.retryAfter) * 1000);
+          setNow(Date.now());
+        }
+        const fields: Record<string, keyof AboutValues> = {
+          full_name_en: "fullNameEn",
+          full_name_ar: "fullNameAr",
+          date_of_birth: "birth",
+          nationality_country_id: "nationality",
+          residence_country_id: "residence",
+          region_id: "region",
+          city_id: "city",
+          gender: "gender",
+          height: "height",
+          weight: "weight",
+          document_number: "idNumber",
+          identity_type: "identityType",
+          has_disability: "disability",
+          has_chronic_condition: "chronic",
+        };
+        if (failure.code === "identity_number_conflict")
+          form.setError("idNumber", { message: t("identityInUse") });
+        for (const field of Object.keys(failure.fields))
+          if (fields[field])
+            form.setError(fields[field], { message: t("checkField") });
+        focusError();
+      }
+    } finally {
+      lock.current = false;
+      mutation.reset();
+    }
+  }
+  if (!snapshot)
+    return loading ? (
+      <p role="status">{t("working")}</p>
+    ) : (
+      <div className="form-stack">
+        <RegistrationError error={error} />
+        <Button onClick={() => void reload()}>{t("retry")}</Button>
+      </div>
+    );
+  const errors = Object.fromEntries(
+    Object.entries(form.formState.errors).map(([key, value]) => [
+      key,
+      value?.message,
+    ]),
+  );
+  return (
+    <form noValidate onSubmit={form.handleSubmit(submit, focusError)}>
+      <RegistrationError error={error} />
+      {error && saved.current?.worker && (
+        <Alert>{t("aboutPartialSaved")}</Alert>
+      )}
+      {reconcile && (
+        <Alert tone="warning">
+          <p>{t("aboutReconcile")}</p>
+          <Button variant="secondary" onClick={() => setReloadDialog(true)}>
+            {t("reloadSavedDetails")}
+          </Button>
+        </Alert>
+      )}
+      <fieldset className="screen-fieldset" disabled={busy || reconcile}>
+        <AboutYouFields
+          values={values}
+          set={set}
+          errors={errors}
+          identityContent={
+            snapshot.identity && !editingIdentity ? (
+              <div className="form-stack">
+                <p>
+                  {locale === "ar"
+                    ? snapshot.identity.identity_type_name_ar ||
+                      snapshot.identity.identity_type_name_en
+                    : snapshot.identity.identity_type_name_en}{" "}
+                  <span className="required-mark">*</span>
+                </p>
+                <p dir="ltr">{snapshot.identity.document_number_masked}</p>
+                <p className="field-hint">{t("identitySaved")}</p>
+                <Button
+                  variant="secondary"
+                  className="change-identity-btn"
+                  onClick={() => {
+                    setEditingIdentity(true);
+                    form.setValue("idNumber", "");
+                  }}
+                >
+                  {t("editIdentity")}
+                </Button>
+              </div>
+            ) : undefined
+          }
+          renderReport={(kind) => (
+            <HealthReportUpload
+              kind={kind}
+              type={snapshot.types.find(
+                (type) => type.code === reportCodes[kind],
+              )}
+              documents={snapshot.documents}
+              draft={reports[kind]}
+              error={reportErrors[kind]}
+              onChange={(draft) => {
+                setReports((old) => ({ ...old, [kind]: draft }));
+                setReportErrors((old) => ({ ...old, [kind]: undefined }));
+                setSuccess(false);
+              }}
+            />
+          )}
+        />
+      </fieldset>
+      {busy && <p role="status">{t(loading ? "working" : stage)}</p>}
+      {success && (
+        <Alert tone="success">
+          <CheckCircle2 size={20} />
+          <p>{t("aboutSaved")}</p>
+        </Alert>
+      )}
+      <div className="step-actions">
+        <Button type="submit" disabled={busy || reconcile || cooldown > 0}>
+          {cooldown ? `${t("retry")} (${cooldown}s)` : t("next")}
+        </Button>
+      </div>
+      <Dialog
+        open={reloadDialog}
+        onClose={() => setReloadDialog(false)}
+        title={t("reloadSavedDetails")}
+      >
+        <p>{t("reloadSavedWarning")}</p>
+        <Button
+          onClick={() => {
+            setReloadDialog(false);
+            void reload();
+          }}
+        >
+          {t("reloadSavedDetails")}
+        </Button>
+        <Button variant="secondary" onClick={() => setReloadDialog(false)}>
+          {t("cancel")}
+        </Button>
+      </Dialog>
+    </form>
+  );
+}

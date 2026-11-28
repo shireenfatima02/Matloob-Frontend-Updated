@@ -1,0 +1,55 @@
+import { z } from "zod";
+import { request } from "./client";
+
+const locationSchema = z.object({
+  id: z.uuid(),
+  name_en: z.string(),
+  name_ar: z.string().nullable(),
+  is_active: z.boolean(),
+  sort_order: z.number().int(),
+});
+const countrySchema = locationSchema.extend({
+  iso2: z.string(),
+  iso3: z.string(),
+  nationality_name_en: z.string().nullable(),
+  nationality_name_ar: z.string().nullable(),
+  dial_code: z.string().nullable(),
+});
+const regionSchema = locationSchema.extend({
+  country_id: z.uuid(),
+  code: z.string(),
+});
+const citySchema = regionSchema.extend({ region_id: z.uuid().nullable() });
+export type LocationOption = z.infer<typeof locationSchema>;
+
+// Active, non-deleted reference lists are public. Do not attach a registration token.
+export const referenceDataApi = {
+  countries: (signal?: AbortSignal) =>
+    request(
+      { method: "GET", url: "/reference-data/countries", signal },
+      z.object({ countries: z.array(countrySchema) }),
+      "public",
+    ),
+  regions: (countryId: string, signal?: AbortSignal) =>
+    request(
+      {
+        method: "GET",
+        url: "/reference-data/regions",
+        params: { country_id: countryId },
+        signal,
+      },
+      z.object({ regions: z.array(regionSchema) }),
+      "public",
+    ),
+  cities: (countryId: string, regionId: string, signal?: AbortSignal) =>
+    request(
+      {
+        method: "GET",
+        url: "/reference-data/cities",
+        params: { country_id: countryId, region_id: regionId },
+        signal,
+      },
+      z.object({ cities: z.array(citySchema) }),
+      "public",
+    ),
+};

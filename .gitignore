@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.review/
+.env.local
+*.tsbuildinfo
+.env
+
+# Integration & Instructions documents
+API_INTEGRATION_PLAN*
+FRONTEND_API_INTEGRATION_GUIDE*
+FRONTEND_DEVELOPMENT_INSTRUCTIONS*
+

@@ -1,0 +1,113 @@
+import { PaymentPage } from "../features/onboarding/payment-details/PaymentPage";
+import { ReviewPage } from "../features/onboarding/review/ReviewPage";
+import { ProfilePage } from "../features/profile/ProfilePage";
+import { LoginPage } from "../features/auth/LoginPage";
+import { SessionStart } from "../features/auth/SessionStart";
+import { WorkPreferencesPage } from "../features/onboarding/work-role/WorkPreferencesPage";
+import { AboutYouPage } from "../features/onboarding/personal-details/AboutYouPage";
+import { lazy, Suspense } from "react";
+import {
+  BrowserRouter,
+  Navigate,
+  Outlet,
+  Route,
+  Routes,
+} from "react-router-dom";
+import { AccountShell } from "../layouts/Header";
+import { LanguageSelection } from "../features/auth/LanguageSelection";
+import { RegistrationPage } from "../features/auth/RegistrationPage";
+import { SplashScreen } from "../features/splash/SplashScreen";
+import { PublicShell } from "../layouts/PublicShell";
+import { JobsPage } from "../features/jobs/JobsPage";
+import { JobDetailPage } from "../features/jobs/JobDetailPage";
+import { JOBS_HOME } from "../features/onboarding/routing";
+
+const PendingPages = import.meta.env.DEV
+  ? lazy(() => import("../development/PreviewApp"))
+  : null;
+
+export function AppRouter() {
+  return (
+    <BrowserRouter>
+      <Routes>
+        {/* Public Routes outside AccountShell */}
+        <Route path="/" element={<SplashScreen />} />
+        <Route path="/language" element={<LanguageSelection />} />
+        <Route
+          path="/jobs"
+          element={
+            <PublicShell>
+              <JobsPage />
+            </PublicShell>
+          }
+        />
+        <Route
+          path="/jobs/:id"
+          element={
+            <PublicShell>
+              <JobDetailPage />
+            </PublicShell>
+          }
+        />
+
+        <Route
+          element={
+            <AccountShell>
+              <Outlet />
+            </AccountShell>
+          }
+        >
+          <Route
+            path="/login"
+            element={<LoginPage key="login" mode="login" />}
+          />
+          <Route
+            path="/phone-login"
+            element={<LoginPage key="phone" mode="phone" />}
+          />
+          <Route
+            path="/forgot-password"
+            element={<LoginPage key="forgot" mode="forgot" />}
+          />
+          <Route
+            path="/reset-password"
+            element={<Navigate to="/forgot-password" replace />}
+          />
+          <Route
+            path="/change-password"
+            element={<LoginPage key="change" mode="change" />}
+          />
+          <Route path="/start" element={<SessionStart />} />
+          <Route path="/register" element={<RegistrationPage />} />
+        </Route>
+        <Route path="/onboarding/work" element={<WorkPreferencesPage />} />
+        <Route path="/onboarding/payment" element={<PaymentPage />} />
+        <Route path="/onboarding/review" element={<ReviewPage />} />
+        <Route path="/status" element={<ProfilePage view="status" />} />
+        <Route path="/profile" element={<ProfilePage view="profile" />} />
+        <Route
+          path="/confirmation"
+          element={<ProfilePage view="confirmation" />}
+        />
+        <Route path="/onboarding/personal" element={<AboutYouPage />} />
+        {PendingPages && (
+          <Route
+            path="/preview/:screen"
+            element={
+              <Suspense
+                fallback={
+                  <div className="app-loading" aria-busy="true">
+                    Matloob · مطلوب
+                  </div>
+                }
+              >
+                <PendingPages />
+              </Suspense>
+            }
+          />
+        )}
+        <Route path="*" element={<Navigate to={JOBS_HOME} replace />} />
+      </Routes>
+    </BrowserRouter>
+  );
+}

@@ -1,0 +1,149 @@
+import { useQuery } from "@tanstack/react-query";
+import {
+  referenceDataApi,
+  type LocationOption,
+} from "../../../api/reference-data.api";
+import { Button, Select } from "../../../components/ui/primitives";
+import { usePreferences } from "../../../stores/preferences";
+
+type LocationField = "nationality" | "residence" | "region" | "city";
+export function LocationFields({
+  values,
+  onChange,
+  errors = {},
+}: {
+  values: Record<string, string>;
+  errors?: Record<string, string | undefined>;
+  onChange: (
+    field: LocationField,
+    value: string,
+    option?: LocationOption,
+  ) => void;
+}) {
+  const { t, locale } = usePreferences();
+  const countries = useQuery({
+    queryKey: ["reference-data", "countries"],
+    queryFn: ({ signal }) => referenceDataApi.countries(signal),
+    enabled: true,
+    staleTime: 300_000,
+  });
+  const countryId = countries.data?.countries.find(
+    (item) => item.id === values.residence,
+  )?.id;
+  const regions = useQuery({
+    queryKey: ["reference-data", "regions", countryId],
+    queryFn: ({ signal }) => referenceDataApi.regions(countryId!, signal),
+    enabled: !!countryId,
+    staleTime: 300_000,
+  });
+  const regionId = regions.data?.regions.find(
+    (item) => item.id === values.region && item.country_id === countryId,
+  )?.id;
+  const cities = useQuery({
+    queryKey: ["reference-data", "cities", countryId, regionId],
+    queryFn: ({ signal }) =>
+      referenceDataApi.cities(countryId!, regionId!, signal),
+    enabled: !!countryId && !!regionId,
+    staleTime: 300_000,
+  });
+  function field(
+    name: LocationField,
+    options: LocationOption[],
+    loading: boolean,
+    error: boolean,
+    retry: () => void,
+    prerequisite?: string,
+  ) {
+    const placeholder =
+      prerequisite ||
+      (loading
+        ? t("working")
+        : error
+          ? t("locationLoadError")
+          : options.length
+            ? t("select")
+            : t("locationEmpty"));
+    return (
+      <div>
+        <Select
+          label={t(name)}
+          error={errors[name]}
+          required
+          searchable
+          value={values[name] || ""}
+          disabled={!!prerequisite || loading || error || !options.length}
+          hint={prerequisite || (error ? t("locationLoadError") : undefined)}
+          onValueChange={(value) => {
+            onChange(
+              name,
+              value,
+              options.find((option) => option.id === value),
+            );
+            if (name === "residence") {
+              onChange("region", "");
+              onChange("city", "");
+            } else if (name === "region") onChange("city", "");
+          }}
+        >
+          <option value="">{placeholder}</option>
+          {options.map((option) => (
+            <option key={option.id} value={option.id}>
+              {locale === "ar"
+                ? option.name_ar || option.name_en
+                : option.name_en}
+            </option>
+          ))}
+        </Select>
+        {error && !prerequisite && (
+          <Button
+            variant="ghost"
+            onClick={retry}
+            disabled={loading}
+            aria-label={`${t("retry")}: ${t(name)}`}
+          >
+            {t("retry")}
+          </Button>
+        )}
+      </div>
+    );
+  }
+  const countryOptions = countries.data?.countries || [];
+  return (
+    <div className="form-grid">
+      {field(
+        "nationality",
+        countryOptions,
+        countries.isFetching,
+        countries.isError,
+        () => void countries.refetch(),
+      )}
+      {field(
+        "residence",
+        countryOptions,
+        countries.isFetching,
+        countries.isError,
+        () => void countries.refetch(),
+      )}
+      {field(
+        "region",
+        regions.data?.regions.filter((item) => item.country_id === countryId) ||
+          [],
+        regions.isFetching,
+        regions.isError,
+        () => void regions.refetch(),
+        !countryId ? t("chooseResidenceFirst") : undefined,
+      )}
+      {field(
+        "city",
+        cities.data?.cities.filter(
+          (item) =>
+            item.country_id === countryId && item.region_id === regionId,
+        ) || [],
+        cities.isFetching,
+        cities.isError,
+        () => void cities.refetch(),
+        !regionId ? t("chooseRegionFirst") : undefined,
+      )}
+    </div>
+  );
+}

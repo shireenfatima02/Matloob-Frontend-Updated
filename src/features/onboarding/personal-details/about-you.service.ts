@@ -1,0 +1,210 @@
+import { workerApi } from "../../../api/worker.api";
+import { documentsApi } from "../../../api/documents.api";
+import { authApi } from "../../../api/auth.api";
+import { ApiError } from "../../../api/client";
+import {
+  aboutDefaults,
+  type AboutValues,
+} from "../../../schemas/about-you.schema";
+import type {
+  Worker,
+  Identity,
+  Health,
+  WorkerDocument,
+  DocumentType,
+  PersonalPayload,
+} from "../../../types/worker";
+
+export type ReportKind = "disability" | "chronic";
+export const reportCodes = {
+  disability: "disability_report",
+  chronic: "chronic_condition_report",
+} as const;
+export type AboutSnapshot = {
+  worker: Worker | null;
+  identity: Identity | null;
+  health: Health | null;
+  documents: WorkerDocument[];
+  types: DocumentType[];
+};
+export type ReportDraft = {
+  file?: File;
+  documentId: string;
+  expiresOn: string;
+};
+export async function loadAbout(): Promise<AboutSnapshot> {
+  const [worker, types] = await Promise.all([
+    workerApi.get(),
+    documentsApi.types(),
+  ]);
+  if (!worker)
+    return {
+      worker,
+      identity: null,
+      health: null,
+      documents: [],
+      types: types.document_types,
+    };
+  const [identity, health, documents] = await Promise.all([
+    workerApi.identity(),
+    workerApi.health(),
+    documentsApi.list(),
+  ]);
+  return {
+    worker,
+    identity,
+    health,
+    documents: documents.documents,
+    types: types.document_types,
+  };
+}
+export function aboutValues(snapshot: AboutSnapshot): AboutValues {
+  const { worker: w, identity: i, health: h } = snapshot;
+  return {
+    ...aboutDefaults,
+    ...(w
+      ? {
+          fullNameEn: w.full_name_en || "",
+          fullNameAr: w.full_name_ar || "",
+          gender: w.gender.toLowerCase(),
+          birth: w.date_of_birth || "",
+          height: String(w.height),
+          weight: String(w.weight),
+          nationality: w.nationality_country_id,
+          residence: w.residence_country_id,
+          region: w.region_id,
+          city: w.city_id,
+        }
+      : {}),
+    ...(i
+      ? {
+          identityType:
+            i.identity_type === "national_id" ? "nationalId" : i.identity_type,
+        }
+      : {}),
+    disability: h ? (h.has_disability ? "yes" : "no") : "",
+    chronic: h ? (h.has_chronic_condition ? "yes" : "no") : "",
+  };
+}
+export function personalPayload(v: AboutValues): PersonalPayload {
+  return {
+    full_name_en: v.fullNameEn.trim(),
+    full_name_ar: v.fullNameAr.trim(),
+    gender: v.gender === "male" ? "Male" : "Female",
+    date_of_birth: v.birth,
+    nationality_country_id: v.nationality,
+    residence_country_id: v.residence,
+    region_id: v.region,
+    city_id: v.city,
+    height: Number(v.height),
+    weight: Number(v.weight),
+  };
+}
+function changed(data: object, current: object | null) {
+  return (
+    !current ||
+    Object.entries(data).some(
+      ([key, value]) => Reflect.get(current, key) !== value,
+    )
+  );
+}
+/** Checkpoints survive later failures. No automatic retry of writes or ambiguous uploads. */
+export async function saveAbout(
+  v: AboutValues,
+  initial: AboutSnapshot,
+  reports: Record<ReportKind, ReportDraft>,
+  editIdentity: boolean,
+  uploaded: Map<File, Map<string, WorkerDocument>>,
+  checkpoint: (snapshot: AboutSnapshot) => void,
+  stage: (
+    step:
+      "savingPersonal" | "savingIdentity" | "savingReports" | "savingHealth",
+  ) => void,
+) {
+  let snapshot = initial;
+  const remember = (changes: Partial<AboutSnapshot>) => {
+    snapshot = { ...snapshot, ...changes };
+    checkpoint(snapshot);
+  };
+  const payload = personalPayload(v);
+  const nationalityChanged =
+    snapshot.worker?.nationality_country_id !== payload.nationality_country_id;
+  if (changed(payload, snapshot.worker)) {
+    stage("savingPersonal");
+    remember({
+      worker: await workerApi.save(payload, snapshot.worker?.row_version),
+    });
+  }
+  if (!snapshot.identity || editIdentity || nationalityChanged) {
+    stage("savingIdentity");
+    remember({
+      identity: await workerApi.saveIdentity(
+        {
+          identity_type:
+            v.identityType === "nationalId"
+              ? "national_id"
+              : (v.identityType as "iqama" | "passport"),
+          ...(!snapshot.identity || editIdentity
+            ? { document_number: v.idNumber }
+            : {}),
+        },
+        snapshot.identity?.row_version,
+      ),
+    });
+  }
+  const ids: Record<ReportKind, string | null> = {
+    disability: null,
+    chronic: null,
+  };
+  for (const kind of ["disability", "chronic"] as const) {
+    if (v[kind] !== "yes") continue;
+    const draft = reports[kind];
+    const type = snapshot.types.find((item) => item.code === reportCodes[kind]);
+    if (!type) throw new ApiError("report_type_unavailable");
+    if (draft.file) {
+      stage("savingReports");
+      const uploadKey = `${type.id}:${draft.expiresOn}`;
+      let doc = uploaded.get(draft.file)?.get(uploadKey);
+      if (!doc) {
+        doc = await documentsApi.upload(
+          type.id,
+          draft.file,
+          draft.expiresOn || undefined,
+        );
+        const versions =
+          uploaded.get(draft.file) || new Map<string, WorkerDocument>();
+        versions.set(uploadKey, doc);
+        uploaded.set(draft.file, versions);
+        remember({ documents: [...snapshot.documents, doc] });
+      }
+      ids[kind] = doc.id;
+    } else {
+      const doc = snapshot.documents.find(
+        (item) =>
+          item.id === draft.documentId && item.document_type_id === type.id,
+      );
+      if (!doc) throw new ApiError("report_required");
+      ids[kind] = doc.id;
+    }
+  }
+  const health = {
+    has_disability: v.disability === "yes",
+    has_chronic_condition: v.chronic === "yes",
+    disability_report_document_id: ids.disability,
+    chronic_condition_report_document_id: ids.chronic,
+  };
+  if (changed(health, snapshot.health)) {
+    stage("savingHealth");
+    remember({
+      health: await workerApi.saveHealth(health, snapshot.health?.row_version),
+    });
+  }
+  const progress = await authApi.progress("access");
+  if (
+    progress.status !== "in_progress" ||
+    progress.steps.find((step) => step.code === "personal_details")?.status !==
+      "completed"
+  )
+    throw new ApiError("about_not_complete");
+  return { snapshot, progress };
+}

@@ -1,0 +1,266 @@
+import { useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { ShieldCheck } from "lucide-react";
+import {
+  paymentApi,
+  type Bank,
+  type BankInput,
+} from "../../../api/payment.api";
+import { documentsApi } from "../../../api/documents.api";
+import { authApi } from "../../../api/auth.api";
+import { ApiError } from "../../../api/client";
+import type { DocumentType, WorkerDocument } from "../../../types/worker";
+import { usePreferences } from "../../../stores/preferences";
+import { useApiTask } from "../../../hooks/useApiTask";
+import { SaveFeedback } from "../../../components/forms/SaveFeedback";
+import { FileUpload } from "../../../components/forms/FileUpload";
+import { documentFileHint } from "../../../utils/document-display";
+import { IbanInput } from "../../../components/forms/IbanInput";
+import { Input, Button, Card } from "../../../components/ui/primitives";
+import { PageHeading } from "../../../components/common/PageHeading";
+import { OnboardingPage } from "../OnboardingPage";
+import { validReportFile } from "../personal-details/HealthReportUpload";
+import { normalizeIban } from "../../../utils/iban";
+import { paymentFieldErrors, type PaymentErrors } from "./payment-validation";
+import { BankNameSelect } from "./BankNameSelect";
+import { localizedBankName } from "./saudi-banks";
+export function PaymentPage() {
+  return (
+    <OnboardingPage stepIndex={2}>
+      <PaymentEditor />
+    </OnboardingPage>
+  );
+}
+function PaymentEditor() {
+  const { t, locale } = usePreferences();
+  const navigate = useNavigate();
+  const task = useApiTask();
+  const [validated, setValidated] = useState(false);
+  const [serverErrors, setServerErrors] = useState<PaymentErrors>({});
+  const clearServerError = (key: keyof PaymentErrors) =>
+    setServerErrors((old) => ({ ...old, [key]: undefined }));
+  useEffect(() => {
+    if (!task.error || task.error.code === "payment_invalid") return;
+    const mapped: PaymentErrors = {};
+    for (const key of [
+      "bank_name",
+      "iban",
+      "account_holder_name",
+      "iban_certificate_document_id",
+      "expires_on",
+    ] as const)
+      if (task.error.fields[key]) mapped[key] = "checkField";
+    if (
+      task.error.fields.file ||
+      ["invalid_document", "document_too_large"].includes(task.error.code)
+    )
+      mapped.iban_certificate_document_id = "reportFileInvalid";
+    if (task.error.code === "bank_details_conflict") mapped.iban = "checkField";
+    setServerErrors(mapped);
+  }, [task.error]);
+  const [loaded, setLoaded] = useState(false),
+    [bank, setBank] = useState<Bank | null>(null),
+    [type, setType] = useState<DocumentType>(),
+    [certificate, setCertificate] = useState<WorkerDocument>(),
+    [file, setFile] = useState<File>(),
+    [expires, setExpires] = useState("");
+  const [name, setName] = useState(""),
+    [holder, setHolder] = useState(""),
+    [iban, setIban] = useState("");
+  const bankName = localizedBankName(name, locale);
+  const values = { name: bankName, holder, iban, bank, type, certificate, file, expires };
+  const errors = {
+    ...serverErrors,
+    ...(validated ? paymentFieldErrors(values) : {}),
+  };
+  const uploaded = useRef<{ file: File; document: WorkerDocument } | undefined>(
+    undefined,
+  );
+  const reload = () =>
+    void task.run(async () => {
+      const [accounts, types, docs] = await Promise.all([
+        paymentApi.get(),
+        documentsApi.types(),
+        documentsApi.list(),
+      ]);
+      if (accounts.bank_accounts.length > 1)
+        throw new ApiError("bank_account_conflict", 409);
+      const saved = accounts.bank_accounts[0] || null;
+      setBank(saved);
+      setName(saved?.bank_name || "");
+      setIban("");
+      setHolder("");
+      setFile(undefined);
+      uploaded.current = undefined;
+      setType(
+        types.document_types.find((item) => item.code === "iban_certificate"),
+      );
+      setCertificate(
+        docs.documents.find(
+          (item) => item.id === saved?.iban_certificate_document_id,
+        ),
+      );
+      setValidated(false);
+      setServerErrors({});
+      setLoaded(true);
+    });
+  useEffect(reload, []);
+  async function save() {
+    await task.run(async () => {
+      setValidated(true);
+      setServerErrors({});
+      const issues = paymentFieldErrors(values);
+      if (Object.keys(issues).length)
+        throw new ApiError("payment_invalid", 422, 0, issues);
+      if (!type) return;
+      let doc = certificate;
+      if (file) {
+        if (uploaded.current?.file === file) doc = uploaded.current.document;
+        else {
+          doc = await documentsApi.upload(type.id, file, expires || undefined);
+          uploaded.current = { file, document: doc };
+        }
+        setCertificate(doc);
+      }
+      const data: Partial<BankInput> = {};
+      if (!bank || bankName !== bank.bank_name) data.bank_name = bankName;
+      if (iban) data.iban = normalizeIban(iban);
+      if (holder) data.account_holder_name = holder.trim();
+      if (doc && doc.id !== bank?.iban_certificate_document_id)
+        data.iban_certificate_document_id = doc.id;
+      const result = bank
+        ? Object.keys(data).length
+          ? await paymentApi.update(bank, data)
+          : bank
+        : await paymentApi.create(data as BankInput);
+      setBank(result);
+      setFile(undefined);
+      setIban("");
+      setHolder("");
+      const progress = await authApi.progress("access");
+      if (
+        !progress.steps.some(
+          (step) =>
+            step.code === "payment_details" && step.status === "completed",
+        )
+      )
+        throw new ApiError("payment_incomplete");
+      navigate("/onboarding/review");
+    }, true);
+  }
+  return (
+    <>
+      <PageHeading required title={t("paymentTitle")} body={t("paymentBody")} />
+      <SaveFeedback task={task} reload={reload} />
+      <form
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <fieldset
+          className="screen-fieldset"
+          disabled={!loaded || task.blocked}
+        >
+          <Card>
+            <div className="form-stack">
+              <BankNameSelect
+                error={errors.bank_name ? t(errors.bank_name) : undefined}
+                value={name}
+                onChange={(value) => {
+                  setName(value);
+                  clearServerError("bank_name");
+                }}
+              />
+              <IbanInput
+                required={!bank}
+                value={iban}
+                onChange={(value) => {
+                  setIban(value);
+                  clearServerError("iban");
+                }}
+                errorMessage={errors.iban ? t(errors.iban) : undefined}
+                savedSummary={bank?.iban_masked}
+                showError={validated}
+              />
+              <Input
+                required={!bank}
+                label={t("holder")}
+                error={
+                  errors.account_holder_name
+                    ? t(errors.account_holder_name)
+                    : undefined
+                }
+                value={holder}
+                placeholder={bank?.account_holder_name_masked}
+                hint={bank ? t("retainSavedValue") : undefined}
+                maxLength={200}
+                onChange={(e) => {
+                  setHolder(e.target.value);
+                  clearServerError("account_holder_name");
+                }}
+                autoComplete="off"
+              />
+              <FileUpload
+                required
+                label={t("ibanCertificate")}
+                errorMessage={
+                  errors.iban_certificate_document_id
+                    ? t(errors.iban_certificate_document_id)
+                    : undefined
+                }
+                help={`${file ? t("fileSaveHint") : certificate ? t("savedFile") : ""} ${documentFileHint(type)}`.trim()}
+                file={file}
+                saved={
+                  certificate
+                    ? {
+                        name: certificate.original_filename,
+                        size: certificate.size_bytes,
+                      }
+                    : undefined
+                }
+                accept={type?.allowed_mime_types.join(",")}
+                validate={(value) =>
+                  type && validReportFile(value, type)
+                    ? undefined
+                    : t("reportFileInvalid")
+                }
+                onChange={(value) => {
+                  setFile(value);
+                  clearServerError("iban_certificate_document_id");
+                  if (!value) setCertificate(undefined);
+                }}
+              />
+              {file && type?.requires_expiry && (
+                <Input
+                  required
+                  label={t("expiryDate")}
+                  error={errors.expires_on ? t(errors.expires_on) : undefined}
+                  type="date"
+                  value={expires}
+                  onChange={(e) => {
+                    setExpires(e.target.value);
+                    clearServerError("expires_on");
+                  }}
+                />
+              )}
+            </div>
+            <div className="privacy-note">
+              <ShieldCheck size={20} />
+              <p>{t("paymentPrivacy")}</p>
+            </div>
+          </Card>
+        </fieldset>
+        <div className="step-actions">
+          <Button variant="ghost" onClick={() => navigate("/onboarding/work")}>
+            {t("back")}
+          </Button>
+          <Button type="submit" disabled={!loaded || task.blocked}>
+            {t("review")}
+          </Button>
+        </div>
+      </form>
+    </>
+  );
+}
